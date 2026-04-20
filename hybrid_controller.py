@@ -20,6 +20,7 @@ deployment uses the same code path with TRAIN_MODE = False.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -43,6 +44,12 @@ MACRO_STEP_LIMIT: int = 15
 MACRO_REACH_PX: float = float(CELL_SIZE)     # "< 1 cell" termination distance
 TRAIN_EVERY_N_STEPS: int = 4                 # gradient steps per sim tick (while training)
 
+# ---------------------------------------------------------------
+# Checkpoint location -- persists DRL learning across simulation runs
+# ---------------------------------------------------------------
+CHECKPOINT_DIR: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoints")
+CHECKPOINT_PATH: str = os.path.join(CHECKPOINT_DIR, "drl_policy.pt")
+
 
 @dataclass
 class _PendingExperience:
@@ -61,14 +68,43 @@ class HybridController:
     def __init__(
         self,
         train_mode: bool = TRAIN_MODE,
+        checkpoint_path: str = CHECKPOINT_PATH,
+        run_logger: Any = None,
     ) -> None:
         self.aco: ACOController = ACOController()
         self.trap_monitor: TrapMonitor = TrapMonitor()
         self.drl: DRLController = DRLController()
         self.train_mode: bool = bool(train_mode)
+        self.checkpoint_path: str = checkpoint_path
+        self.run_logger = run_logger      # optional RunLogger (or None)
 
         # Per-drone pending experience (keyed by drone.id)
         self._pending: Dict[int, _PendingExperience] = {}
+
+        # Per-drone "was TRAPPED last tick?" flag for rising-edge trap counting
+        self._was_trapped: Dict[int, bool] = {}
+
+        # Load prior learning if a checkpoint exists (persistent training)
+        if os.path.isfile(self.checkpoint_path):
+            try:
+                self.drl.trainer.load(self.checkpoint_path)
+                print(f"[HybridController] Loaded DRL checkpoint from {self.checkpoint_path} "
+                      f"(episodes={self.drl.trainer.episode_count}, "
+                      f"global_step={self.drl.trainer.global_step})")
+            except Exception as e:
+                print(f"[HybridController] Failed to load checkpoint ({e}); starting fresh.")
+
+    # -----------------------------------------------------------
+    # Checkpoint helper -- called from SimulationManager on end-of-run
+    # -----------------------------------------------------------
+    def save_checkpoint(self) -> None:
+        try:
+            self.drl.trainer.save(self.checkpoint_path)
+            print(f"[HybridController] Saved DRL checkpoint to {self.checkpoint_path} "
+                  f"(episodes={self.drl.trainer.episode_count}, "
+                  f"global_step={self.drl.trainer.global_step})")
+        except Exception as e:
+            print(f"[HybridController] Failed to save checkpoint: {e}")
 
     # =================================================================
     # Simulation hook -- one call per pygame tick
@@ -85,6 +121,7 @@ class HybridController:
         Drone-drone separation is intentionally NOT performed here; it remains
         the responsibility of SimulationManager._resolve_drone_collisions().
         """
+        tick_new_cells = 0
         for drone in drones:
             # --- 1. Sensing
             drone.sense()
@@ -93,6 +130,7 @@ class HybridController:
             drone.new_cells_this_step = 0
             drone.register_cell_visit()
             is_new = drone.new_cells_this_step > 0
+            tick_new_cells += drone.new_cells_this_step
 
             # --- 3. FSM dispatch
             if drone.state == STATE_ACO:
@@ -111,7 +149,13 @@ class HybridController:
         # --- 5. Periodic training (shared across all drones)
         if self.train_mode:
             for _ in range(TRAIN_EVERY_N_STEPS):
-                self.drl.trainer.train_step()
+                loss = self.drl.trainer.train_step()
+                if self.run_logger is not None:
+                    self.run_logger.on_train_loss(loss)
+
+        # --- 6. Per-tick log bookkeeping
+        if self.run_logger is not None:
+            self.run_logger.on_tick(tick_new_cells)
 
     # =================================================================
     # STATE 1 + 2 -- ACO + silent monitor
@@ -125,6 +169,11 @@ class HybridController:
         """
         self.aco.step_drone(drone, map_manager)
         trapped = self.trap_monitor.update(drone, is_new_cell)
+        # Rising-edge trap count for the logger (don't double-count consecutive ticks)
+        if trapped and not self._was_trapped.get(drone.id, False):
+            if self.run_logger is not None:
+                self.run_logger.on_trap()
+        self._was_trapped[drone.id] = bool(trapped)
         if trapped:
             drone.state = STATE_DRL
 
@@ -139,6 +188,9 @@ class HybridController:
         drone.macro_target = goal_xy
         drone.macro_steps = 0
         drone.state = STATE_MACRO
+
+        if self.run_logger is not None:
+            self.run_logger.on_macro_start()
 
         if self.train_mode:
             self._pending[drone.id] = _PendingExperience(
@@ -254,6 +306,9 @@ class HybridController:
             self.drl.trainer.on_episode_end()
             del self._pending[drone.id]
 
+        if self.run_logger is not None:
+            self.run_logger.on_macro_end(reached_goal=reached_goal, timeout=timeout)
+
         drone.state = STATE_RESET
 
     # =================================================================
@@ -272,5 +327,6 @@ class HybridController:
         """Full reset: clear pheromone field and drop all pending experiences."""
         self.aco.reset()
         self._pending.clear()
+        self._was_trapped.clear()
         for d in drones:
             d.reset_fsm()

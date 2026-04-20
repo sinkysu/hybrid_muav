@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"import py_compile; [py_compile.compile\\(f, doraise=True\\) for f in ['main.py','hybrid_controller.py','obstacle_generator.py','run_logger.py','drl/trainer.py']]; print\\('OK'\\)\")"
+    ]
+  }
+}

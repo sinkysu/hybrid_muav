@@ -173,12 +173,42 @@ class DQNTrainer:
     # Checkpoints
     # -----------------------------------------------------------
     def save(self, path: str) -> None:
-        torch.save(self.policy.state_dict(), path)
+        """Persist full training state so learning resumes across runs.
+
+        Saves the policy net, target net, optimizer state, and the counters
+        that drive epsilon decay + target sync. The replay buffer is *not*
+        serialised (it can be large and is easy to repopulate after a warmup).
+        """
+        import os as _os
+        _os.makedirs(_os.path.dirname(_os.path.abspath(path)) or ".", exist_ok=True)
+        torch.save(
+            {
+                "policy": self.policy.state_dict(),
+                "target": self.target.state_dict(),
+                "optimizer": self.optimizer.state_dict(),
+                "global_step": int(self.global_step),
+                "episode_count": int(self.episode_count),
+            },
+            path,
+        )
 
     def load(self, path: str, map_location: Optional[str] = None) -> None:
-        sd = torch.load(path, map_location=map_location or self.device)
-        self.policy.load_state_dict(sd)
-        self.target.load_state_dict(sd)
+        """Load a checkpoint. Accepts either the new dict format or the legacy
+        bare-state_dict format so older saves keep working."""
+        ckpt = torch.load(path, map_location=map_location or self.device)
+        if isinstance(ckpt, dict) and "policy" in ckpt:
+            self.policy.load_state_dict(ckpt["policy"])
+            self.target.load_state_dict(ckpt.get("target", ckpt["policy"]))
+            if "optimizer" in ckpt:
+                try:
+                    self.optimizer.load_state_dict(ckpt["optimizer"])
+                except Exception:
+                    pass
+            self.global_step = int(ckpt.get("global_step", 0))
+            self.episode_count = int(ckpt.get("episode_count", 0))
+        else:
+            self.policy.load_state_dict(ckpt)
+            self.target.load_state_dict(ckpt)
 
     # -----------------------------------------------------------
     # GRU hidden helper

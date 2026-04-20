@@ -22,7 +22,7 @@ import numpy as np
 # Screen & grid constants (single source of truth)
 # ---------------------------------------------------------------
 SCREEN_WIDTH: int = 1000
-SCREEN_HEIGHT: int = 800
+SCREEN_HEIGHT: int = 600
 UI_BAR_HEIGHT: int = 80                         # Bottom UI bar reserved for buttons
 MAP_HEIGHT: int = SCREEN_HEIGHT - UI_BAR_HEIGHT # Drones may not enter the UI bar
 

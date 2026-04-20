@@ -29,6 +29,8 @@ from drone import (
     DRONE_BODY_RADIUS, MIN_DRONE_SEPARATION,
 )
 from hybrid_controller import HybridController
+from obstacle_generator import generate as generate_obstacles
+from run_logger import RunLogger
 
 # ==========================================
 # DRONE PALETTE (from original algoA.py)
@@ -103,13 +105,19 @@ class SimulationManager:
         self.simulation_state = STATE_SETUP
         self.num_drones = 3  # Default number of drones
 
-        # Hybrid FSM controller (ACO + TrapMonitor + DRL + macro exec)
-        self.hybrid_controller = HybridController()
+        # Per-run logger (writes to logs/runs.jsonl)
+        self.run_logger = RunLogger()
 
-        # Setup mode variables
-        self.placing_obstacle = False
-        self.obstacle_start_pos = None
-        self.temp_obstacle_radius = 0
+        # Hybrid FSM controller (ACO + TrapMonitor + DRL + macro exec)
+        # Auto-loads any prior checkpoint so learning persists across runs.
+        self.hybrid_controller = HybridController(run_logger=self.run_logger)
+
+        # Critical-obstacle layout is generated automatically; manual placement
+        # has been removed. `obstacle_summary` is kept so the logger can record
+        # what the agents faced this run.
+        self.obstacle_summary: dict = {}
+        self.obstacle_seed: int | None = None
+        self._regenerate_obstacles()
 
         # Create buttons
         button_y = SCREEN_HEIGHT - 60
@@ -126,6 +134,12 @@ class SimulationManager:
         self.input_text = str(self.num_drones)
         self.font = pygame.font.Font(None, 36)
         self.small_font = pygame.font.Font(None, 24)
+
+    def _regenerate_obstacles(self) -> None:
+        """Clear the map and procedurally place critical trap-like obstacles."""
+        import random as _random
+        self.obstacle_seed = _random.randint(0, 2**31 - 1)
+        self.obstacle_summary = generate_obstacles(self.map, seed=self.obstacle_seed)
 
     def spawn_drones(self):
         self.drones = []
@@ -195,35 +209,15 @@ class SimulationManager:
             else:
                 self.input_active = False
 
-            if event.button == 1:
-                if not any(btn.rect.collidepoint(event.pos) for btn in
-                           [self.start_pause_btn, self.reset_btn, self.exit_btn]):
-                    if event.pos[1] < MAP_HEIGHT:
-                        self.placing_obstacle = True
-                        self.obstacle_start_pos = event.pos
-                        self.temp_obstacle_radius = 0
-
-            if event.button == 3:
-                self.map.remove_obstacle_at(event.pos[0], event.pos[1])
-
-        if event.type == pygame.MOUSEBUTTONUP:
-            if event.button == 1 and self.placing_obstacle:
-                if self.temp_obstacle_radius > 5:
-                    self.map.add_obstacle(self.obstacle_start_pos[0],
-                                          self.obstacle_start_pos[1],
-                                          self.temp_obstacle_radius)
-                self.placing_obstacle = False
-                self.obstacle_start_pos = None
-                self.temp_obstacle_radius = 0
-
-        if event.type == pygame.MOUSEMOTION and self.placing_obstacle:
-            dx = event.pos[0] - self.obstacle_start_pos[0]
-            dy = event.pos[1] - self.obstacle_start_pos[1]
-            self.temp_obstacle_radius = int(math.sqrt(dx * dx + dy * dy))
-
         if self.start_pause_btn.handle_event(event):
             if self.simulation_state == STATE_SETUP:
                 self.spawn_drones()
+                self.run_logger.start(
+                    num_drones=self.num_drones,
+                    obstacle_seed=self.obstacle_seed,
+                    obstacle_summary=self.obstacle_summary,
+                    drl_episodes_start=self.hybrid_controller.drl.trainer.episode_count,
+                )
                 self.simulation_state = STATE_RUNNING
                 self.start_pause_btn.text = "Pause"
                 self.start_pause_btn.color = (150, 150, 0)
@@ -246,16 +240,29 @@ class SimulationManager:
             self.running = False
 
     def reset_simulation(self):
-        self.map.clear()
+        # If a run was in progress, finalise the log record and persist learning.
+        self._finalize_run_if_active()
+
         self.hybrid_controller.reset(self.drones)
         self.drones = []
+        # Regenerate a fresh critical-obstacle layout for the next run.
+        self._regenerate_obstacles()
         self.simulation_state = STATE_SETUP
         self.start_pause_btn.text = "Start"
         self.start_pause_btn.color = (0, 150, 0)
         self.start_pause_btn.hover_color = (0, 200, 0)
-        self.placing_obstacle = False
-        self.obstacle_start_pos = None
-        self.temp_obstacle_radius = 0
+
+    def _finalize_run_if_active(self) -> None:
+        """End-of-run hook: write log record + save DRL checkpoint."""
+        if not self.run_logger.active:
+            return
+        self.run_logger.finish(
+            map_manager=self.map,
+            drl_episodes_end=self.hybrid_controller.drl.trainer.episode_count,
+            drl_global_step=self.hybrid_controller.drl.trainer.global_step,
+            drl_epsilon_end=self.hybrid_controller.drl.trainer.current_epsilon(),
+        )
+        self.hybrid_controller.save_checkpoint()
 
     def handle_running_events(self, event):
         if self.start_pause_btn.handle_event(event):
@@ -317,16 +324,19 @@ class SimulationManager:
         self.screen.fill((30, 30, 30))
         self.draw_map()
 
-        title = self.font.render("Setup Mode: Place Obstacles & Configure", True, (255, 255, 255))
+        title = self.font.render("Setup: Auto-Generated Critical Obstacles", True, (255, 255, 255))
         self.screen.blit(title, (SCREEN_WIDTH // 2 - title.get_width() // 2, 20))
 
+        shape_list = ", ".join(self.obstacle_summary.get("shape_types", []))
         instructions = [
-            "Left Click + Drag: Create circular obstacle",
-            "Right Click: Remove obstacle",
+            f"Obstacles generated (seed={self.obstacle_seed}, n={self.obstacle_summary.get('n_shapes', 0)})",
+            f"Shapes: {shape_list}",
+            "Press Reset to regenerate a new layout.",
+            "DRL checkpoint auto-loads and auto-saves -- learning persists across runs.",
         ]
         for i, text in enumerate(instructions):
             surf = self.small_font.render(text, True, (200, 200, 200))
-            self.screen.blit(surf, (50, 60 + i * 25))
+            self.screen.blit(surf, (50, 60 + i * 22))
 
         pygame.draw.rect(self.screen, (255, 255, 255) if self.input_active else (200, 200, 200),
                          self.input_rect, 2)
@@ -335,12 +345,6 @@ class SimulationManager:
 
         label = self.small_font.render("Enter drones Num", True, (255, 255, 255))
         self.screen.blit(label, (self.input_rect.x - 150, self.input_rect.y + 10))
-
-        if self.placing_obstacle and self.obstacle_start_pos:
-            pygame.draw.circle(self.screen, (100, 100, 100, 128),
-                               self.obstacle_start_pos, self.temp_obstacle_radius, 2)
-            pygame.draw.circle(self.screen, (150, 150, 150, 100),
-                               self.obstacle_start_pos, self.temp_obstacle_radius)
 
         self.start_pause_btn.draw(self.screen)
         self.reset_btn.draw(self.screen)
@@ -388,6 +392,8 @@ class SimulationManager:
             self.update_physics()
             self.draw()
             self.clock.tick(30)
+        # On window close / Exit: persist run record + DRL weights before quitting.
+        self._finalize_run_if_active()
         pygame.quit()
 
 
