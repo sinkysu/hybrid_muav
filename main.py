@@ -217,6 +217,7 @@ class SimulationManager:
                     obstacle_seed=self.obstacle_seed,
                     obstacle_summary=self.obstacle_summary,
                     drl_episodes_start=self.hybrid_controller.drl.trainer.episode_count,
+                    aco_mode=self.hybrid_controller.aco.mode_label,
                 )
                 self.simulation_state = STATE_RUNNING
                 self.start_pause_btn.text = "Pause"
@@ -328,7 +329,10 @@ class SimulationManager:
         self.screen.blit(title, (SCREEN_WIDTH // 2 - title.get_width() // 2, 20))
 
         shape_list = ", ".join(self.obstacle_summary.get("shape_types", []))
+        mode = self.hybrid_controller.aco.mode_label
+        mode_hint = "(set HYBRID_ACO_BASELINE=1 to run baseline ACO)" if mode == "hybrid_novelty" else "(unset HYBRID_ACO_BASELINE to enable novelty bias)"
         instructions = [
+            f"ACO mode: {mode}  {mode_hint}",
             f"Obstacles generated (seed={self.obstacle_seed}, n={self.obstacle_summary.get('n_shapes', 0)})",
             f"Shapes: {shape_list}",
             "Press Reset to regenerate a new layout.",

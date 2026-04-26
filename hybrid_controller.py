@@ -122,6 +122,7 @@ class HybridController:
         the responsibility of SimulationManager._resolve_drone_collisions().
         """
         tick_new_cells = 0
+        tick_distance_px = 0.0
         for drone in drones:
             # --- 1. Sensing
             drone.sense()
@@ -143,8 +144,10 @@ class HybridController:
             elif drone.state == STATE_RESET:
                 self._tick_reset(drone, map_manager)
 
-            # --- 4. Physics integration
+            # --- 4. Physics integration (snapshot pos to measure true displacement)
+            prev = np.array(drone.pos, dtype=float)
             drone.update()
+            tick_distance_px += float(np.linalg.norm(drone.pos - prev))
 
         # --- 5. Periodic training (shared across all drones)
         if self.train_mode:
@@ -153,9 +156,9 @@ class HybridController:
                 if self.run_logger is not None:
                     self.run_logger.on_train_loss(loss)
 
-        # --- 6. Per-tick log bookkeeping
+        # --- 6. Per-tick log bookkeeping (coverage delta + flight distance)
         if self.run_logger is not None:
-            self.run_logger.on_tick(tick_new_cells)
+            self.run_logger.on_tick(tick_new_cells, tick_distance_px)
 
     # =================================================================
     # STATE 1 + 2 -- ACO + silent monitor

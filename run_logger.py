@@ -32,6 +32,12 @@ Record schema (one JSON object per line):
     drl_epsilon_end     epsilon at end of run
     drl_avg_loss        mean of per-tick training losses (nan if no updates)
     drl_loss_count      number of gradient steps with a finite loss
+    aco_mode            "hybrid_novelty" or "baseline_aco"
+    total_distance_px   sum of |velocity| over every drone-tick (rough flight distance)
+    total_energy        HOVER_COST_PER_DRONE_TICK * drone-ticks
+                        + MOVE_COST_PER_PIXEL * total_distance_px
+    energy_per_coverage total_energy / max(coverage_ratio, 1e-6) -- the headline
+                        fuel-efficiency metric (lower is better)
 """
 from __future__ import annotations
 
@@ -46,6 +52,18 @@ from map_manager import GRID_W, GRID_H, CELL_FREE
 
 DEFAULT_LOG_DIR: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 DEFAULT_LOG_FILE: str = os.path.join(DEFAULT_LOG_DIR, "runs.jsonl")
+
+# ---------------------------------------------------------------
+# Simple drone-energy model
+#
+# Real quadrotors burn the bulk of their battery on hovering (rotor RPM
+# fighting gravity), with a smaller marginal cost per metre of horizontal
+# motion. We approximate this as a fixed per-tick "hover" charge plus a
+# per-pixel "movement" charge. Absolute units are arbitrary -- only the
+# ratio between baseline and hybrid runs matters for the comparison.
+# ---------------------------------------------------------------
+HOVER_COST_PER_DRONE_TICK: float = 1.0
+MOVE_COST_PER_PIXEL: float = 0.5
 
 
 class RunLogger:
@@ -63,6 +81,7 @@ class RunLogger:
         self._obstacle_seed: Optional[int] = None
         self._obstacle_summary: Dict[str, Any] = {}
         self._drl_episodes_start: int = 0
+        self._aco_mode: str = ""
 
         # Live counters updated by HybridController during the run
         self.ticks: int = 0
@@ -73,6 +92,8 @@ class RunLogger:
         self.total_new_cells: int = 0
         self.loss_sum: float = 0.0
         self.loss_count: int = 0
+        self.total_distance_px: float = 0.0
+        self.total_energy: float = 0.0
 
     # -----------------------------------------------------------
     # Lifecycle
@@ -83,6 +104,7 @@ class RunLogger:
         obstacle_seed: Optional[int],
         obstacle_summary: Dict[str, Any],
         drl_episodes_start: int,
+        aco_mode: str = "",
     ) -> None:
         self._active = True
         self._start_dt = datetime.now(timezone.utc)
@@ -91,6 +113,7 @@ class RunLogger:
         self._obstacle_seed = obstacle_seed
         self._obstacle_summary = dict(obstacle_summary)
         self._drl_episodes_start = int(drl_episodes_start)
+        self._aco_mode = str(aco_mode)
 
         self.ticks = 0
         self.traps_triggered = 0
@@ -100,6 +123,8 @@ class RunLogger:
         self.total_new_cells = 0
         self.loss_sum = 0.0
         self.loss_count = 0
+        self.total_distance_px = 0.0
+        self.total_energy = 0.0
 
     @property
     def active(self) -> bool:
@@ -108,11 +133,17 @@ class RunLogger:
     # -----------------------------------------------------------
     # Live counters (called from the hybrid controller)
     # -----------------------------------------------------------
-    def on_tick(self, new_cells_delta: int) -> None:
+    def on_tick(self, new_cells_delta: int, distance_delta_px: float = 0.0) -> None:
         if not self._active:
             return
         self.ticks += 1
         self.total_new_cells += int(new_cells_delta)
+        self.total_distance_px += float(distance_delta_px)
+        # Hover cost is per drone-tick; movement cost is per pixel travelled
+        self.total_energy += (
+            HOVER_COST_PER_DRONE_TICK * float(self._num_drones)
+            + MOVE_COST_PER_PIXEL * float(distance_delta_px)
+        )
 
     def on_trap(self) -> None:
         if self._active:
@@ -156,6 +187,15 @@ class RunLogger:
 
         avg_loss = (self.loss_sum / self.loss_count) if self.loss_count > 0 else float("nan")
 
+        # Headline efficiency metric: energy spent per unit of map covered.
+        # Lower is better. We clamp coverage to a tiny floor so a 0-coverage
+        # run doesn't divide-by-zero and instead produces a (huge) finite number.
+        energy_per_coverage = self.total_energy / max(coverage_ratio, 1e-6)
+        distance_per_new_cell = (
+            self.total_distance_px / float(self.total_new_cells)
+            if self.total_new_cells > 0 else float("nan")
+        )
+
         record: Dict[str, Any] = {
             "run_id": self._run_id,
             "started_at": self._start_dt.isoformat() if self._start_dt else None,
@@ -164,6 +204,7 @@ class RunLogger:
             "num_drones": self._num_drones,
             "obstacle_seed": self._obstacle_seed,
             "obstacle_summary": self._obstacle_summary,
+            "aco_mode": self._aco_mode,
             "ticks": self.ticks,
             "coverage_ratio": round(coverage_ratio, 5),
             "traps_triggered": self.traps_triggered,
@@ -171,6 +212,12 @@ class RunLogger:
             "macros_reached": self.macros_reached,
             "macros_timeout": self.macros_timeout,
             "total_new_cells": self.total_new_cells,
+            "total_distance_px": round(self.total_distance_px, 2),
+            "total_energy": round(self.total_energy, 3),
+            "energy_per_coverage": round(energy_per_coverage, 3),
+            "distance_per_new_cell": (
+                None if math.isnan(distance_per_new_cell) else round(distance_per_new_cell, 4)
+            ),
             "drl_episodes_start": self._drl_episodes_start,
             "drl_episodes_end": int(drl_episodes_end),
             "drl_global_step": int(drl_global_step),

@@ -19,12 +19,13 @@ and drone-drone separation are the responsibility of other modules.
 from __future__ import annotations
 
 import math
+import os
 import random
 from typing import Any, List, Optional, Tuple
 
 import numpy as np
 
-from map_manager import CELL_SIZE, GRID_W, GRID_H, CELL_OBSTACLE
+from map_manager import CELL_SIZE, GRID_W, GRID_H, CELL_OBSTACLE, CELL_UNKNOWN, CELL_FREE
 from drone import SPEED
 
 # ---------------------------------------------------------------
@@ -40,6 +41,26 @@ TAU_MAX: float = 1.0
 # Patch radius (in cells) over which the Gaussian pheromone reduction is
 # applied around the drone's new position each step.
 REDUCTION_PATCH_CELLS: int = 25     # ~100 px at CELL_SIZE=4
+
+# ---------------------------------------------------------------
+# Novelty / frontier bias (fuel-efficiency improvement)
+#
+# The vanilla ACO weight (tau^ALPHA * eta^BETA) treats CELL_UNKNOWN and
+# CELL_FREE neighbours equally, so drones happily wander back over already-
+# mapped territory -- pure wasted flight time. Multiplying the weight by
+# NOVELTY_BONUS for unknown cells (and 1.0 for already-explored cells)
+# strongly biases the next step toward frontiers, dramatically reducing
+# revisit-distance and therefore fuel.
+#
+# Set environment variable HYBRID_ACO_BASELINE=1 to disable this bias and
+# fall back to the original behaviour -- this is the "traditional ACO"
+# baseline you compare against to demonstrate the hybrid system's energy
+# savings.
+# ---------------------------------------------------------------
+NOVELTY_BONUS: float = 8.0
+
+_BASELINE_FLAG = os.environ.get("HYBRID_ACO_BASELINE", "0").strip().lower()
+USE_NOVELTY_BIAS: bool = _BASELINE_FLAG not in ("1", "true", "yes", "on")
 
 # ---------------------------------------------------------------
 # Direction table -- 8-connected, ordered by 45 deg increments so turn
@@ -70,9 +91,21 @@ _GAUSS_NORM: float = 1.0 / (2.0 * math.sqrt(2.0 * math.pi))
 class ACOController:
     """Owns the pheromone field and produces per-drone navigation velocities."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        use_novelty_bias: Optional[bool] = None,
+        novelty_bonus: float = NOVELTY_BONUS,
+    ) -> None:
         # Pheromone grid shares shape with MapManager.grid; initialised to TAU_MAX.
         self.tau: np.ndarray = np.full((GRID_W, GRID_H), TAU_MAX, dtype=np.float32)
+        # Resolve novelty config: explicit arg wins, otherwise env-var default
+        self.use_novelty_bias: bool = USE_NOVELTY_BIAS if use_novelty_bias is None else bool(use_novelty_bias)
+        self.novelty_bonus: float = float(novelty_bonus)
+
+    @property
+    def mode_label(self) -> str:
+        """Short string identifying the controller mode for logging/diagnostics."""
+        return "hybrid_novelty" if self.use_novelty_bias else "baseline_aco"
 
     # -----------------------------------------------------------
     # Public API
@@ -161,11 +194,18 @@ class ACOController:
             ngx, ngy = gx + dxg, gy + dyg
             if not (0 <= ngx < GRID_W and 0 <= ngy < GRID_H):
                 continue
-            if ground[ngx, ngy] == CELL_OBSTACLE:
+            cell = ground[ngx, ngy]
+            if cell == CELL_OBSTACLE:
                 continue
             tau_j = float(self.tau[ngx, ngy])
             eta = self._heading_factor(last_dir, d_idx) * self._distance_factor(d_idx)
-            weight = (tau_j ** ALPHA) * (eta ** BETA)
+            # Novelty bias: prefer unknown cells over already-explored free cells.
+            # Disabled when running the baseline-ACO comparison.
+            if self.use_novelty_bias and cell == CELL_UNKNOWN:
+                novelty = self.novelty_bonus
+            else:
+                novelty = 1.0
+            weight = (tau_j ** ALPHA) * (eta ** BETA) * novelty
             out.append((d_idx, ngx, ngy, weight))
         return out
 
